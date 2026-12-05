@@ -106,6 +106,8 @@ struct Paths {
     int32_t token = 1;             // --tokens 1
     int64_t pos0 = 0;
     int warm_runs = 8;
+    int gen = 0;                  // --gen N: greedy generation through the decode window
+    std::vector<int32_t> prompt;  // --prompt-tokens a,b,c
     std::string out_path = "/tmp/mig_logits.f32";
 };
 
@@ -124,10 +126,22 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--token") == 0 && i + 1 < argc) P.token = (int32_t) std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--warm-runs") == 0 && i + 1 < argc) P.warm_runs = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) P.out_path = argv[++i];
+        else if (std::strcmp(argv[i], "--gen") == 0 && i + 1 < argc) P.gen = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--prompt-tokens") == 0 && i + 1 < argc) {
+            const std::string s(argv[++i]);
+            size_t p = 0;
+            while (p <= s.size()) {
+                const size_t q = s.find(',', p);
+                const std::string piece = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
+                if (!piece.empty()) P.prompt.push_back((int32_t) std::stol(piece));
+                if (q == std::string::npos) break;
+                p = q + 1;
+            }
+        }
         else {
             std::fprintf(stderr, "usage: %s [--pack DIR] [--native SHARD1] [--ple-gguf SHARD2] "
                                  "[--expert-profile FILE] [--max-context N] [--expert-cache N] [--max-t N] "
-                                 "[--token ID] [--warm-runs N] [--out FILE]\n", argv[0]);
+                                 "[--token ID] [--warm-runs N] [--out FILE] [--gen N] [--prompt-tokens a,b,c]\n", argv[0]);
             return 2;
         }
     }
@@ -542,6 +556,73 @@ int main(int argc, char** argv) {
     std::vector<float> logits((size_t) n_vocab);
     std::vector<int32_t> out(1, -1);
     const int32_t tok = P.token;
+
+    // ================================ --gen N: real generation ================================
+    // Greedy decode through the same 1-token window the engine decodes with.  The prompt is fed one
+    // window per token (slow, but exact: the decode window is the path being measured), then each
+    // generated token is fed back at the next position.  The per-token time below covers the PLE's two
+    // halves, the window, the whole-vocabulary readback and the argmax -- a whole token round.
+    if (P.gen > 0) {
+        std::vector<int32_t> produced;
+        std::vector<double> gen_ms;
+        int64_t pos = P.pos0;
+        int32_t cur = tok;
+        for (size_t i = 0; i + 1 < P.prompt.size(); ++i) {
+            ss.ple_token = P.prompt[i];
+            if (ss.ple.ready() && !strata::core::ple_issue_token(ss.ple, err)) die("ple_issue_token", err);
+            if (ss.ple.ready() && !strata::core::ple_finish_token(ss.ple, main_cs, err)) die("ple_finish_token", err);
+            if (!ver.run(1, &P.prompt[i], pos, &drive_pool_multi, &drive, out.data(), err))
+                die("Verifier::run (prompt)", err);
+            if (!ver.wait_commit(err)) die("Verifier::wait_commit", err);
+            ++pos;
+        }
+        if (!P.prompt.empty()) cur = P.prompt.back();
+        for (int i = 0; i < P.gen; ++i) {
+            drive.d.layers = 0;
+            drive.d.experts = 0;
+            drive.d.failed = false;
+            const Clock::time_point t0 = Clock::now();
+            ss.ple_token = cur;
+            if (ss.ple.ready() && !strata::core::ple_issue_token(ss.ple, err)) die("ple_issue_token", err);
+            if (ss.ple.ready() && !strata::core::ple_finish_token(ss.ple, main_cs, err)) die("ple_finish_token", err);
+            if (!ver.run(1, &cur, pos, &drive_pool_multi, &drive, out.data(), err))
+                die("Verifier::run (gen)", err);
+            if (!ver.copy_logits(0, logits.data())) die("Verifier::copy_logits", "failed");
+            if (!ver.wait_commit(err)) die("Verifier::wait_commit", err);
+            if (drive.d.failed) die("the expert pool", drive.d.fail != nullptr ? drive.d.fail : "(no message)");
+            gen_ms.push_back(ms_since(t0));
+            int32_t nxt = out[0];
+            if (nxt < 0) {   // fall back to the float logits if the head left no token
+                double b = -1e30F;
+                nxt = 0;
+                for (size_t j = 0; j < logits.size(); ++j)
+                    if (logits[j] > b) { b = logits[j]; nxt = (int32_t) j; }
+            }
+            produced.push_back(nxt);
+            cur = nxt;
+            ++pos;
+        }
+        std::printf("GEN_TOKENS");
+        for (int32_t t : produced) std::printf(" %d", (int) t);
+        std::printf("\n");
+        if (!gen_ms.empty()) {
+            std::vector<double> s = gen_ms;
+            std::sort(s.begin(), s.end());
+            double sum = 0;
+            for (double v : s) sum += v;
+            const double med = s[s.size() / 2];
+            std::printf("GEN_MS min %.2f median %.2f mean %.2f n %zu tok_s %.2f\n",
+                        s.front(), med, sum / (double) s.size(), s.size(), 1000.0 / med);
+            std::fprintf(stderr,
+                         "verifier_driver: generation %zu tokens, median %.2f ms/token -> %.2f tok/s "
+                         "(prompt %zu tokens, pos %lld -> %lld)\n",
+                         s.size(), med, 1000.0 / med, P.prompt.size(), (long long) P.pos0, (long long) pos);
+        }
+        std::printf("COLD_DRIVER_MS %.0f\n", ms_since(t_all));
+        std::printf("INIT_MS %.0f\n", init_ms);
+        return 0;
+    }
+
     int32_t argmax_first = -1;
     {
         Drive& t = drive;
