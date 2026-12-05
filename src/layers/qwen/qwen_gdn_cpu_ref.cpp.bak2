@@ -1,0 +1,484 @@
+// src/layers/qwen/qwen_gdn_cpu_ref.cpp
+// CPU reference forward for one GDN layer: SSM + MoE FFN.
+// SSM op sequence from engine/src/core/layer.cpp gdn_layer():
+//   qkv GEMV -> depthwise conv1d(k=4)+SiLU -> L2-norm q,k / sqrt(S) ->
+//   alpha/beta BF16 GEMV -> dt=softplus(beta)+dt_bias; gate=sigmoid(alpha.dt+ssm_a)+dt ->
+//   recurrence (DeltaNet: decay+outer+readout) ->
+//   z GEMV (attn_gate) -> y = rms_norm(o)*ssm_norm*sigmoid(z) -> ssm_out GEMV.
+#include "strata2/layers/qwen/qwen_gdn_cpu_ref.hpp"
+#include "strata2/core/cpu_ops.hpp"
+#include <fstream>
+#include <cstring>
+#include <cstdint>
+#include <vector>
+#include <algorithm>
+#include <numeric>
+#include <cassert>
+#include <cmath>
+#include <map>
+
+namespace strata2::layers::qwen {
+
+// ------------------------------------------------------------------ GGUF parse
+static bool rs2(std::ifstream& f, std::string& s) {
+    uint64_t l; if (!f.read((char*)&l, 8)) return false;
+    s.resize((size_t)l);
+    if (l && !f.read(&s[0], (std::streamsize)l)) return false;
+    return true;
+}
+static bool skip_val2(std::ifstream& f) {
+    uint32_t t; if (!f.read((char*)&t, 4)) return false;
+    switch (t) {
+        case 0: case 1: case 7: f.seekg(1, std::ios::cur); return true;
+        case 2: case 3:         f.seekg(2, std::ios::cur); return true;
+        case 4: case 5: case 6: f.seekg(4, std::ios::cur); return true;
+        case 10: case 11: case 12: f.seekg(8, std::ios::cur); return true;
+        case 8: { std::string s2; return rs2(f, s2); }
+        case 9: {
+            uint32_t at; uint64_t al;
+            f.read((char*)&at, 4); f.read((char*)&al, 8);
+            if (at == 8) {
+                for (uint64_t i=0;i<al;++i){std::string s2;if(!rs2(f,s2))return false;}
+                return true;
+            }
+            int es=(at<=1)?1:(at<=3)?2:(at<=6)?4:8;
+            f.seekg((std::streamoff)((uint64_t)es*al),std::ios::cur);
+            return true;
+        }
+        default: return false;
+    }
+}
+struct TI2 {
+    std::string name; uint32_t type; uint64_t offset; uint64_t ne;
+    uint64_t dims[4]; uint32_t n_dims;
+};
+static bool parse_shard2(const std::string& path, std::vector<TI2>& tensors,
+                         uint64_t& data_off, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err="cannot open "+path; return false; }
+    char m[4]; f.read(m,4);
+    if (std::memcmp(m,"GGUF",4)){err="not GGUF";return false;}
+    uint32_t ver; f.read((char*)&ver,4);
+    uint64_t tc,kv; f.read((char*)&tc,8); f.read((char*)&kv,8);
+    for (uint64_t i=0;i<kv;++i){std::string k;if(!rs2(f,k)){err="kv";return false;}if(!skip_val2(f)){err="kv skip";return false;}}
+    tensors.resize((size_t)tc);
+    for (size_t i=0;i<(size_t)tc;++i){
+        TI2& ti=tensors[i];
+        if(!rs2(f,ti.name)){err="name";return false;}
+        f.read((char*)&ti.n_dims,4); ti.ne=1;
+        for(uint32_t d=0;d<ti.n_dims&&d<4;++d){f.read((char*)&ti.dims[d],8);ti.ne*=ti.dims[d];}
+        f.read((char*)&ti.type,4); f.read((char*)&ti.offset,8);
+    }
+    uint64_t pos=(uint64_t)f.tellg();
+    data_off=(pos+31)&~(uint64_t)31;
+    return true;
+}
+
+static uint64_t tensor_bytes_for_type(uint32_t t, uint64_t ne) {
+    switch(t){
+        case 0: return ne*4;         // F32
+        case 1: return ne*2;         // F16
+        case 30: return ne*2;        // BF16
+        case 12: return (ne/256)*144; // Q4_K
+        case 13: return (ne/256)*176; // Q5_K
+        case 14: return (ne/256)*210; // Q6_K
+        case 18: return (ne/256)*98;  // IQ3_XXS
+        case 19: return (ne/256)*50;  // IQ1_S
+        case 20: return (ne/32)*18;   // IQ4_NL
+        case 21: return (ne/256)*110; // IQ3_S
+        case 22: return (ne/256)*82;  // IQ2_S
+        case 23: return (ne/256)*136; // IQ4_XS
+        case 29: return (ne/256)*56;  // IQ1_M
+        case 42: return (ne/64)*18;   // Q2_0
+        default: return ne*2;
+    }
+}
+static bool gguf_type_supported(uint32_t t) {
+    switch(t){case 1:case 12:case 13:case 14:case 18:case 19:case 20:
+              case 21:case 22:case 23:case 29:case 30:case 42:return true;}
+    return false;
+}
+static strata2::core::DType gguf_to_dtype(uint32_t t) {
+    using strata2::core::DType;
+    switch(t){
+        case 1:  return DType::F16;
+        case 30: return DType::BF16;
+        case 12: return DType::Q4_K;
+        case 13: return DType::Q5_K;
+        case 14: return DType::Q6_K;
+        case 29: return DType::IQ1_M;
+        case 18: return DType::IQ3_XXS;
+        case 19: return DType::IQ1_S;
+        case 20: return DType::IQ4_NL;
+        case 21: return DType::IQ3_S;
+        case 22: return DType::IQ2_S;
+        case 23: return DType::IQ4_XS;
+        case 42: return DType::Q2_0;
+        default: return DType::IQ3_XXS;
+    }
+}
+static std::vector<uint8_t> load_raw(const std::string& path, uint64_t data_off,
+                                     uint64_t off, uint64_t nb, std::string& err) {
+    std::ifstream f(path,std::ios::binary);
+    if(!f){err="open fail "+path;return {};}
+    f.seekg((std::streamoff)(data_off+off));
+    std::vector<uint8_t> buf(nb);
+    f.read((char*)buf.data(),(std::streamsize)nb);
+    if(!f.good()){err="read fail @"+std::to_string(data_off+off);return {};}
+    return buf;
+}
+
+// Generic quantised GEMV: W[n_out, n_in] row-major quant, x[n_in] -> out[n_out]
+static bool gemv_quant(const uint8_t* W, uint32_t type,
+                       int64_t n_out, int64_t n_in,
+                       const float* x, float* out, std::string& err) {
+    using namespace strata2::core;
+    if(!gguf_type_supported(type)){err="unsupported type "+std::to_string(type);return false;}
+    DType dt=gguf_to_dtype(type);
+    const int64_t be=block_elems(dt);
+    const int64_t bb=(int64_t)block_bytes(dt);
+    const int64_t row_bytes=(n_in/be)*bb;
+    std::vector<float> row(n_in);
+    for(int64_t r=0;r<n_out;++r){
+        if(!dequantize(dt,W+r*row_bytes,row.data(),n_in)){err="dq row "+std::to_string(r);return false;}
+        float acc=0.f;
+        for(int64_t j=0;j<n_in;++j) acc+=row[j]*x[j];
+        out[r]=acc;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ weight loading
+bool load_gdn_weights(const std::string& gguf_path, int layer_idx,
+                      GdnLayerWeights& out, std::string& err) {
+    std::vector<TI2> tensors; uint64_t data_off;
+    if(!parse_shard2(gguf_path,tensors,data_off,err)) return false;
+    out.gguf_path=gguf_path; out.data_offset=data_off;
+    out.layer_idx=layer_idx;
+    const std::string p="blk."+std::to_string(layer_idx)+".";
+    const TI2 *t_up=nullptr,*t_gate=nullptr,*t_down=nullptr;
+    const TI2 *t_router=nullptr,*t_norm=nullptr;
+    const TI2 *t_qkv=nullptr,*t_agate=nullptr,*t_sout=nullptr;
+    const TI2 *t_conv=nullptr,*t_snorm=nullptr,*t_dt=nullptr;
+    const TI2 *t_a=nullptr,*t_alpha=nullptr,*t_beta=nullptr,*t_anorm=nullptr;
+    for(const auto& ti:tensors){
+        const std::string& n=ti.name;
+        if(n==p+"ffn_up_exps.weight")        t_up=&ti;
+        else if(n==p+"ffn_gate_exps.weight") t_gate=&ti;
+        else if(n==p+"ffn_down_exps.weight") t_down=&ti;
+        else if(n==p+"ffn_gate_inp.weight")  t_router=&ti;
+        else if(n==p+"hc_ffn_norm.weight")   t_norm=&ti;
+        else if(n==p+"attn_qkv.weight")      t_qkv=&ti;
+        else if(n==p+"attn_gate.weight")     t_agate=&ti;
+        else if(n==p+"ssm_out.weight")       t_sout=&ti;
+        else if(n==p+"ssm_conv1d.weight")    t_conv=&ti;
+        else if(n==p+"ssm_norm.weight")      t_snorm=&ti;
+        else if(n==p+"ssm_dt.bias")          t_dt=&ti;
+        else if(n==p+"ssm_a")                t_a=&ti;
+        else if(n==p+"ssm_alpha.weight")     t_alpha=&ti;
+        else if(n==p+"ssm_beta.weight")      t_beta=&ti;
+        else if(n==p+"hc_attn_norm.weight")  t_anorm=&ti;
+    }
+    if(!t_up||!t_gate||!t_down)
+        {err="expert tensors missing layer "+std::to_string(layer_idx);return false;}
+    if(!t_router||!t_norm)
+        {err="router/norm missing layer "+std::to_string(layer_idx);return false;}
+    if(!t_qkv||!t_agate||!t_sout)
+        {err="ssm projections missing layer "+std::to_string(layer_idx);return false;}
+    if(!t_conv||!t_snorm||!t_dt||!t_a||!t_alpha||!t_beta||!t_anorm)
+        {err="ssm tensors missing layer "+std::to_string(layer_idx);return false;}
+
+    out.n_embd  =(int64_t)t_up->dims[0];
+    out.n_ff    =(int64_t)t_up->dims[1];
+    out.n_expert=(int64_t)t_up->dims[2];
+    out.up_exps_off  =t_up->offset;   out.up_exps_type  =t_up->type;
+    out.gate_exps_off=t_gate->offset;  out.gate_exps_type=t_gate->type;
+    out.down_exps_off=t_down->offset;  out.down_exps_type=t_down->type;
+    out.k_top=10;
+
+    if(t_router->type!=30){err="router expected BF16";return false;}
+    {
+        uint64_t nb=tensor_bytes_for_type(t_router->type,t_router->ne);
+        auto buf=load_raw(gguf_path,data_off,t_router->offset,nb,err);
+        if(buf.empty()) return false;
+        out.ffn_gate_inp.resize(t_router->ne);
+        std::memcpy(out.ffn_gate_inp.data(),buf.data(),nb);
+        out.router_n_expert=(int64_t)t_router->dims[1];
+        out.router_n_embd  =(int64_t)t_router->dims[0];
+    }
+    if(t_norm->type!=0){err="hc_ffn_norm expected F32";return false;}
+    {
+        auto buf=load_raw(gguf_path,data_off,t_norm->offset,t_norm->ne*4,err);
+        if(buf.empty()) return false;
+        out.hc_ffn_norm.resize(t_norm->ne);
+        std::memcpy(out.hc_ffn_norm.data(),buf.data(),t_norm->ne*4);
+        out.hc_norm_dim=(int64_t)t_norm->ne;
+    }
+
+    // SSM tensors
+    SsmWeights& s=out.ssm;
+    s.n_embd=out.n_embd; s.C=10240; s.V=48; s.K=16; s.S=128; s.V_dim=6144;
+    auto lf32=[&](const TI2* ti,std::vector<float>& dst,const char* what)->bool{
+        if(ti->type!=0){err=std::string(what)+" expected F32";return false;}
+        auto buf=load_raw(gguf_path,data_off,ti->offset,ti->ne*4,err);
+        if(buf.empty()) return false;
+        dst.resize(ti->ne); std::memcpy(dst.data(),buf.data(),ti->ne*4); return true;
+    };
+    if(!lf32(t_a,  s.ssm_a,      "ssm_a"))      return false;
+    if(!lf32(t_dt, s.ssm_dt_bias,"ssm_dt.bias")) return false;
+    if(!lf32(t_snorm,s.ssm_norm, "ssm_norm"))   return false;
+    if(!lf32(t_anorm,s.hc_attn_norm,"hc_attn_norm")) return false;
+    if(!lf32(t_conv,s.ssm_conv1d,"ssm_conv1d")) return false;
+    auto lbf16=[&](const TI2* ti,std::vector<uint16_t>& dst,const char* what)->bool{
+        if(ti->type!=30){err=std::string(what)+" expected BF16";return false;}
+        auto buf=load_raw(gguf_path,data_off,ti->offset,ti->ne*2,err);
+        if(buf.empty()) return false;
+        dst.resize(ti->ne); std::memcpy(dst.data(),buf.data(),ti->ne*2); return true;
+    };
+    if(!lbf16(t_alpha,s.ssm_alpha,"ssm_alpha")) return false;
+    if(!lbf16(t_beta, s.ssm_beta, "ssm_beta"))  return false;
+    s.qkv_off=t_qkv->offset;   s.qkv_type=t_qkv->type;   s.qkv_rows=(int64_t)t_qkv->dims[1];
+    s.gate_off=t_agate->offset; s.gate_type=t_agate->type; s.gate_rows=(int64_t)t_agate->dims[1];
+    s.out_off=t_sout->offset;   s.out_type=t_sout->type;   s.out_rows=(int64_t)t_sout->dims[1];
+    s.loaded=true;
+    return true;
+}
+
+// ------------------------------------------------------------------ per-layer SSM state
+struct GdnSsmState {
+    std::vector<float> state;      // [V * S * S]
+    std::vector<float> conv_state; // [C * (k-1)] = [10240*3]
+    bool initialised=false;
+};
+// Map layer_idx -> state.  For the reference path one token at a time.
+static std::map<int, GdnSsmState> g_ssm_states;
+
+// ------------------------------------------------------------------ SSM forward
+// mixed: HC-read output [n_embd]. y_out: ssm_out projection result [n_embd].
+static bool ssm_forward_cpu(const GdnLayerWeights& w,
+                            const float* mixed, float* y_out, std::string& err) {
+    using namespace strata2::core;
+    const SsmWeights& s=w.ssm;
+    const int64_t n_embd=s.n_embd, C=s.C, V=s.V, K=s.K, S=s.S, V_dim=s.V_dim;
+    const int64_t qk=S*K;  // 2048
+
+    GdnSsmState& st=g_ssm_states[w.layer_idx];
+    if(!st.initialised){
+        st.state.assign((size_t)V*S*S,0.f);
+        st.conv_state.assign((size_t)C*3,0.f);
+        st.initialised=true;
+    }
+
+    // 1. qkv = W_qkv @ mixed  -> [C=10240]
+    std::vector<float> qkv(s.qkv_rows);
+    {
+        uint64_t nb=tensor_bytes_for_type(s.qkv_type,(uint64_t)n_embd*s.qkv_rows);
+        auto Wbuf=load_raw(w.gguf_path,w.data_offset,s.qkv_off,nb,err);
+        if(Wbuf.empty()) return false;
+        if(!gemv_quant(Wbuf.data(),s.qkv_type,s.qkv_rows,n_embd,mixed,qkv.data(),err)) return false;
+    }
+
+    // 2. depthwise conv1d k=4 + SiLU
+    // GGUF dims [4, 10240]: innermost dim (fastest) = 4 (taps), outer = 10240 (channels)
+    // so weight[channel c, tap k] = ssm_conv1d[k + c*4]
+    std::vector<float> h(C);
+    for(int64_t c=0;c<C;++c){
+        // history: [oldest, ..., prev, new]
+        float x0=st.conv_state[c*3+0],x1=st.conv_state[c*3+1],x2=st.conv_state[c*3+2];
+        float x3=qkv[c];
+        float acc = s.ssm_conv1d[c*4+0]*x0 + s.ssm_conv1d[c*4+1]*x1
+                  + s.ssm_conv1d[c*4+2]*x2 + s.ssm_conv1d[c*4+3]*x3;
+        h[c]=acc/(1.f+std::exp(-acc));  // SiLU
+        // shift history
+        st.conv_state[c*3+0]=x1; st.conv_state[c*3+1]=x2; st.conv_state[c*3+2]=x3;
+    }
+
+    // 3. L2-norm q (first qk) and k (next qk), v untouched; then scale by 1/sqrt(S)
+    auto l2norm=[&](float* x,int64_t n){
+        double sum=0.0;
+        for(int64_t i=0;i<n;++i) sum+=(double)x[i]*x[i];
+        float sc=(float)(1.0/std::sqrt(sum+1e-12));
+        for(int64_t i=0;i<n;++i) x[i]*=sc;
+    };
+    l2norm(h.data(),qk);
+    l2norm(h.data()+qk,qk);
+    const float sq=1.f/std::sqrt((float)S);
+    for(int64_t i=0;i<2*qk;++i) h[i]*=sq;
+
+    // 4. alpha = W_alpha @ mixed [V], beta = W_beta @ mixed [V]  (BF16 GEMV)
+    auto bf16f=[](uint16_t b){uint32_t u=(uint32_t)b<<16;float v;std::memcpy(&v,&u,4);return v;};
+    std::vector<float> alpha(V),beta_v(V);
+    for(int64_t i=0;i<V;++i){
+        float a=0.f,b=0.f;
+        const uint16_t* ra=s.ssm_alpha.data()+(size_t)i*n_embd;
+        const uint16_t* rb=s.ssm_beta.data() +(size_t)i*n_embd;
+        for(int64_t j=0;j<n_embd;++j){a+=bf16f(ra[j])*mixed[j];b+=bf16f(rb[j])*mixed[j];}
+        alpha[i]=a; beta_v[i]=b;
+    }
+
+    // dt = softplus(beta_v + dt_bias)  = log(1+exp(x))
+    // gate for recurrence: sigmoid(alpha + a + dt) + dt  where a = ssm_a[i]
+    std::vector<float> dt_v(V), gate_v(V);
+    for(int64_t i=0;i<V;++i){
+        float raw=beta_v[i]+s.ssm_dt_bias[i];
+        float dt=(float)std::log1p(std::exp((double)raw));  // softplus
+        dt_v[i]=dt;
+        float g_in=alpha[i]+s.ssm_a[i]+dt;
+        gate_v[i]=1.f/(1.f+std::exp(-g_in))+dt;
+    }
+
+    // 5. Recurrence: DeltaNet-style per v-head
+    // q: [K, S], k: [K, S], v: [V, S]
+    const float* q_ptr=h.data();
+    const float* k_ptr=h.data()+qk;
+    const float* v_ptr=h.data()+2*qk;
+    std::vector<float> o(V_dim,0.f);
+    for(int64_t i=0;i<V;++i){
+        const int64_t qh_i=i%K;
+        const float* qi=q_ptr+qh_i*S;
+        const float* ki=k_ptr+qh_i*S;
+        const float* vi=v_ptr+i*S;
+        float* Si=st.state.data()+(size_t)i*S*S;
+        float* oi=o.data()+i*S;
+        // decay: S *= exp(beta-based decay)  (-exp(ssm_a + dt) from original)
+        float decay=std::exp(-std::exp(s.ssm_a[i]+dt_v[i]));
+        for(int64_t a2=0;a2<S*S;++a2) Si[a2]*=decay;
+        // update: S += gate * q outer k
+        float g=gate_v[i];
+        for(int64_t r=0;r<S;++r){
+            float qr=g*qi[r];
+            for(int64_t c2=0;c2<S;++c2) Si[r*S+c2]+=qr*ki[c2];
+        }
+        // readout: o = S @ v
+        for(int64_t r=0;r<S;++r){
+            float acc=0.f;
+            const float* row=Si+r*S;
+            for(int64_t c2=0;c2<S;++c2) acc+=row[c2]*vi[c2];
+            oi[r]=acc;
+        }
+    }
+
+    // 6. z = W_gate @ mixed  -> [V_dim=6144]
+    std::vector<float> z(V_dim);
+    {
+        uint64_t nb=tensor_bytes_for_type(s.gate_type,(uint64_t)n_embd*s.gate_rows);
+        auto Wbuf=load_raw(w.gguf_path,w.data_offset,s.gate_off,nb,err);
+        if(Wbuf.empty()) return false;
+        if(!gemv_quant(Wbuf.data(),s.gate_type,s.gate_rows,n_embd,mixed,z.data(),err)) return false;
+    }
+
+    // 7. y = rms_norm_per_head(o) * ssm_norm * sigmoid(z)
+    std::vector<float> y(V_dim);
+    for(int64_t i=0;i<V;++i){
+        const float* oi=o.data()+i*S;
+        float* yi=y.data()+i*S;
+        double sum2=0.0;
+        for(int64_t j=0;j<S;++j) sum2+=(double)oi[j]*oi[j];
+        float sc=(float)(1.0/std::sqrt(sum2/(double)S+1e-6));
+        for(int64_t j=0;j<S;++j){
+            float sig=1.f/(1.f+std::exp(-z[i*S+j]));
+            yi[j]=oi[j]*sc*s.ssm_norm[j]*sig;
+        }
+    }
+
+    // 8. ssm_out = W_out @ y  -> [n_embd]
+    {
+        uint64_t nb=tensor_bytes_for_type(s.out_type,(uint64_t)V_dim*s.out_rows);
+        auto Wbuf=load_raw(w.gguf_path,w.data_offset,s.out_off,nb,err);
+        if(Wbuf.empty()) return false;
+        if(!gemv_quant(Wbuf.data(),s.out_type,s.out_rows,V_dim,y.data(),y_out,err)) return false;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ MoE forward
+static bool moe_forward_cpu(const GdnLayerWeights& w,
+                            const float* input, float* output,
+                            int* top_expert_ids, std::string& err) {
+    using namespace strata2::core;
+    const int64_t n_embd=w.n_embd, n_ff=w.n_ff;
+    const int64_t n_expert=w.router_n_expert, k_top=w.k_top;
+
+    int64_t nwl=(w.hc_norm_dim>=n_embd)?n_embd:w.hc_norm_dim;
+    std::vector<float> x_norm(n_embd);
+    rms_norm_cpu(input,w.hc_ffn_norm.data(),x_norm.data(),nwl);
+    for(int64_t i=nwl;i<n_embd;++i) x_norm[i]=0.f;
+
+    std::vector<float> logits(n_expert);
+    gemv_bf16_cpu(w.ffn_gate_inp.data(),x_norm.data(),logits.data(),w.router_n_embd,n_expert);
+
+    std::vector<float> probs(logits.begin(),logits.end());
+    softmax_cpu(probs.data(),n_expert);
+
+    std::vector<int> idx(n_expert);
+    std::iota(idx.begin(),idx.end(),0);
+    std::partial_sort(idx.begin(),idx.begin()+k_top,idx.end(),
+                      [&](int a,int b){return probs[a]>probs[b];});
+    if(top_expert_ids)
+        for(int i=0;i<k_top;++i) top_expert_ids[i]=idx[i];
+
+
+    auto dt_up  =gguf_to_dtype(w.up_exps_type);
+    auto dt_gate=gguf_to_dtype(w.gate_exps_type);
+    auto dt_down=gguf_to_dtype(w.down_exps_type);
+    const int64_t urb=(int64_t)(block_bytes(dt_up)   *(n_embd/block_elems(dt_up)));
+    const int64_t grb=(int64_t)(block_bytes(dt_gate)*(n_embd/block_elems(dt_gate)));
+    const int64_t drb=(int64_t)(block_bytes(dt_down)*(n_ff  /block_elems(dt_down)));
+    const int64_t ueb=n_ff*urb, geb=n_ff*grb, deb=n_embd*drb;
+
+    std::vector<float> acc(n_embd,0.f);
+    std::vector<float> up_row(n_embd),gate_row(n_embd),h(n_ff),down_rf(n_ff);
+    std::vector<uint8_t> eu(ueb),eg(geb),ed(deb);
+
+    std::ifstream f(w.gguf_path,std::ios::binary);
+    if(!f){err="reopen "+w.gguf_path;return false;}
+
+    for(int ki=0;ki<k_top;++ki){
+        int e=idx[ki]; float we=probs[e];
+        f.seekg((std::streamoff)(w.data_offset+w.up_exps_off  +(uint64_t)e*ueb)); f.read((char*)eu.data(),(std::streamsize)ueb); if(!f.good()){err="up expert "+std::to_string(e);return false;}
+        f.seekg((std::streamoff)(w.data_offset+w.gate_exps_off+(uint64_t)e*geb)); f.read((char*)eg.data(),(std::streamsize)geb); if(!f.good()){err="gate expert "+std::to_string(e);return false;}
+        f.seekg((std::streamoff)(w.data_offset+w.down_exps_off+(uint64_t)e*deb)); f.read((char*)ed.data(),(std::streamsize)deb); if(!f.good()){err="down expert "+std::to_string(e);return false;}
+        for(int64_t r=0;r<n_ff;++r){
+            if(!dequantize(dt_up,  eu.data()+r*urb,up_row.data(),n_embd)){err="dq up";return false;}
+            if(!dequantize(dt_gate,eg.data()+r*grb,gate_row.data(),n_embd)){err="dq gate";return false;}
+            float du=0.f,dg=0.f;
+            for(int64_t j=0;j<n_embd;++j){du+=up_row[j]*x_norm[j];dg+=gate_row[j]*x_norm[j];}
+            h[r]=(dg/(1.f+std::exp(-dg)))*du;
+        }
+        for(int64_t r=0;r<n_embd;++r){
+            if(!dequantize(dt_down,ed.data()+r*drb,down_rf.data(),n_ff)){err="dq down";return false;}
+            float dot=0.f;
+            for(int64_t j=0;j<n_ff;++j) dot+=down_rf[j]*h[j];
+            acc[r]+=we*dot;
+        }
+    }
+    for(int64_t i=0;i<n_embd;++i) output[i]=input[i]+acc[i];
+    return true;
+}
+
+// ------------------------------------------------------------------ public entry
+bool gdn_layer_forward_cpu(const GdnLayerWeights& w,
+                           const float* input, float* output,
+                           float* ssm_out_proj,
+                           int* top_expert_ids, std::string& err) {
+    // SSM half uses attn HC-read (mixed from hc_attn)
+    if(w.ssm.loaded && ssm_out_proj){
+        if(!ssm_forward_cpu(w,input,ssm_out_proj,err)) return false;
+    } else if(ssm_out_proj){
+        for(int64_t i=0;i<w.n_embd;++i) ssm_out_proj[i]=0.f;
+    }
+    // MoE half
+    if(!moe_forward_cpu(w,input,output,top_expert_ids,err)) return false;
+    return true;
+}
+
+// Legacy 4-arg overload for existing M3 test.
+bool gdn_layer_forward_cpu(const GdnLayerWeights& w,
+                           const float* input, float* output,
+                           int* top_expert_ids, std::string& err) {
+    return moe_forward_cpu(w,input,output,top_expert_ids,err);
+}
+
+void gdn_ssm_states_reset() { g_ssm_states.clear(); }
+
+} // namespace strata2::layers::qwen

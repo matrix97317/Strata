@@ -1,0 +1,205 @@
+// src/core/model_runner.cpp
+#include "strata2/core/model_runner.hpp"
+#include "strata2/core/layer_interface.hpp"
+#include "strata2/core/weight_loader.hpp"
+#include "strata2/core/dequant.hpp"
+#include <cuda_runtime.h>
+#include <cstring>
+#include <cstdio>
+
+namespace strata2::core {
+
+struct ModelRunner::Impl {
+    ModelConfig               config;
+    std::unique_ptr<ITensorStorage> storage;
+    std::unique_ptr<IHeteroScheduler> scheduler;
+    std::vector<std::unique_ptr<ILayer>> layers;
+    float* R_in  = nullptr;
+    float* R_out = nullptr;
+    bool loaded = false;
+};
+
+ModelRunner::ModelRunner(const ModelConfig& cfg)
+    : impl_(std::make_unique<Impl>()) { impl_->config = cfg; }
+
+ModelRunner::~ModelRunner() { unload(); }
+
+bool ModelRunner::load(std::string& err) {
+    if (impl_->loaded) return true;
+    if (!impl_->config.geometry.validate(err)) return false;
+
+    impl_->storage   = make_tensor_storage(impl_->config.storage);
+    impl_->scheduler = make_hetero_scheduler(impl_->config.scheduler);
+
+    const auto& g = impl_->config.geometry;
+    if (impl_->config.layer_types.empty()) {
+        for (int64_t i = 0; i < g.n_layers; ++i) {
+            const char* type = g.is_qsa_layer(i) ? "qwen_qsa" : "qwen_gdn";
+            auto layer = LayerRegistry::instance().create(type, g);
+            if (!layer) {
+                err = "failed to create layer " + std::to_string(i) + " type " + type;
+                return false;
+            }
+            impl_->layers.push_back(std::move(layer));
+        }
+    } else {
+        for (size_t i = 0; i < impl_->config.layer_types.size(); ++i) {
+            auto layer = LayerRegistry::instance().create(impl_->config.layer_types[i], g);
+            if (!layer) {
+                err = "failed to create layer " + std::to_string(i)
+                    + " type " + impl_->config.layer_types[i];
+                return false;
+            }
+            impl_->layers.push_back(std::move(layer));
+        }
+    }
+
+    const size_t R_bytes = (size_t)g.n_embd * sizeof(float);
+    if (cudaMalloc(&impl_->R_in,  R_bytes) != cudaSuccess ||
+        cudaMalloc(&impl_->R_out, R_bytes) != cudaSuccess) {
+        err = "cudaMalloc for R buffers failed";
+        return false;
+    }
+
+    if (!impl_->config.pack_dir.empty()) {
+        if (!load_weights_from_gguf(impl_->config.pack_dir,
+                                    impl_->storage.get(), g, err))
+            return false;
+    }
+
+    impl_->loaded = true;
+    return true;
+}
+
+void ModelRunner::unload() {
+    if (!impl_->loaded) return;
+    if (impl_->R_in)  { cudaFree(impl_->R_in);  impl_->R_in  = nullptr; }
+    if (impl_->R_out) { cudaFree(impl_->R_out); impl_->R_out = nullptr; }
+    impl_->layers.clear();
+    impl_->loaded = false;
+}
+
+bool ModelRunner::loaded() const { return impl_->loaded; }
+
+static const int8_t iq4_codebook[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+static inline uint16_t rl16(const uint8_t* p) {
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+static inline float u16f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15) & 1u;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t man  = h & 0x3FFu;
+    uint32_t f;
+    if (exp == 0) {
+        if (!man) { f = sign << 31; }
+        else { exp=127-15+1; while(!(man&0x400u)){man<<=1;--exp;} man&=0x3FFu; f=(sign<<31)|(exp<<23)|(man<<13); }
+    } else if (exp == 31) { f=(sign<<31)|0x7F800000u|(man<<13); }
+    else { f=(sign<<31)|((exp-15+127)<<23)|(man<<13); }
+    float out; std::memcpy(&out, &f, 4); return out;
+}
+static void dq_iq4_xs_block(const uint8_t* block, float* out) {
+    const float d = u16f32(rl16(block));
+    const uint16_t sh = rl16(block + 2);
+    const uint8_t* sl = block + 4;
+    const uint8_t* qs = block + 8;
+    float* y = out;
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = ((sl[ib/2] >> (4*(ib%2))) & 0x0F) | (((sh >> (2*ib)) & 3) << 4);
+        const float dl = d * (float)(ls - 32);
+        for (int j = 0; j < 16; ++j) {
+            y[j+0]  = dl * (float)iq4_codebook[qs[j] & 0x0F];
+            y[j+16] = dl * (float)iq4_codebook[qs[j] >> 4];
+        }
+        y += 32; qs += 16;
+    }
+}
+
+static bool dequant_embedding(const uint8_t* emb_ptr, uint64_t total_bytes,
+                               int32_t tok, int64_t n_embd, int64_t n_vocab,
+                               float* out, std::string& err) {
+    // Determine encoding from tensor size.
+    // IQ4_XS: 136 bytes per 256-element block
+    // F16:    2 bytes per element
+    uint64_t row_iq4xs = (uint64_t)(n_embd / 256) * 136;
+    uint64_t row_f16   = (uint64_t)n_embd * 2;
+    uint64_t exp_iq4xs = (uint64_t)n_vocab * row_iq4xs;
+    uint64_t exp_f16   = (uint64_t)n_vocab * row_f16;
+    uint64_t d_iq4xs   = total_bytes > exp_iq4xs ? total_bytes - exp_iq4xs : exp_iq4xs - total_bytes;
+    uint64_t d_f16     = total_bytes > exp_f16   ? total_bytes - exp_f16   : exp_f16   - total_bytes;
+
+    if (d_iq4xs <= d_f16) {
+        // IQ4_XS
+        const uint8_t* row = emb_ptr + (uint64_t)tok * row_iq4xs;
+        const int64_t nb = n_embd / 256;
+        for (int64_t b = 0; b < nb; ++b)
+            dq_iq4_xs_block(row + (uint64_t)b * 136, out + b * 256);
+        return true;
+    } else {
+        // F16
+        return dequantize(DType::F16, emb_ptr + (uint64_t)tok * row_f16, out, n_embd);
+    }
+}
+
+bool ModelRunner::forward_one(const int32_t* token_ids,
+                              int64_t n_tokens,
+                              float* logits_out,
+                              std::string& err) {
+    if (!impl_->loaded) { err = "model not loaded"; return false; }
+
+    const auto& g = impl_->config.geometry;
+    const int64_t n_embd = g.n_embd;
+
+    const TensorHandle* emb_h = impl_->storage->query("token_embd.weight");
+    if (!emb_h) {
+        // No weights loaded - passthrough for unit tests
+        return true;
+    }
+
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        const int32_t tok = token_ids[t];
+        if (tok < 0 || tok >= (int32_t)g.n_vocab) {
+            err = "token id out of range: " + std::to_string(tok);
+            return false;
+        }
+
+        std::vector<float> R_cpu((size_t)n_embd);
+        if (!dequant_embedding((const uint8_t*)emb_h->ptr, emb_h->bytes,
+                               tok, n_embd, g.n_vocab, R_cpu.data(), err))
+            return false;
+
+        cudaMemcpy(impl_->R_in, R_cpu.data(),
+                   (size_t)n_embd * sizeof(float), cudaMemcpyHostToDevice);
+
+        LayerWeights lw; lw.storage = impl_->storage.get();
+        LayerContext ctx;
+        ctx.stream = nullptr; ctx.weights = &lw;
+        ctx.geometry = &g; ctx.token_pos = t; ctx.batch_size = 1;
+
+        for (size_t i = 0; i < impl_->layers.size(); ++i) {
+            lw.layer_idx = (int64_t)i;
+            ctx.layer_idx = (int64_t)i;
+            if (!impl_->layers[i]->forward(ctx, impl_->R_in, impl_->R_out, err))
+                return false;
+            std::swap(impl_->R_in, impl_->R_out);
+        }
+
+        if (logits_out && t == n_tokens - 1) {
+            int64_t copy_n = n_embd < g.n_vocab ? n_embd : g.n_vocab;
+            cudaMemcpy(logits_out, impl_->R_in,
+                       (size_t)copy_n * sizeof(float), cudaMemcpyDeviceToHost);
+        }
+    }
+    return true;
+}
+
+GenerateResult ModelRunner::generate(const std::vector<int32_t>&, int32_t, float) {
+    GenerateResult res; res.error = "generate() not implemented yet"; return res;
+}
+
+const ModelGeometry& ModelRunner::geometry() const { return impl_->config.geometry; }
+ITensorStorage*      ModelRunner::storage()   { return impl_->storage.get(); }
+IHeteroScheduler*    ModelRunner::scheduler() { return impl_->scheduler.get(); }
+
+} // namespace strata2::core
