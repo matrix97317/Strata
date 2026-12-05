@@ -18,6 +18,9 @@ struct ModelConfig {
     StorageConfig            storage;
     SchedulerConfig          scheduler;
     std::string              pack_dir;    // path to model pack
+    std::string              shard1_path;  // --native: first GGUF model shard
+    std::string              shard2_path;  // --ple-gguf: second GGUF model shard
+    std::string              profile_path; // --expert-profile: ranked expert profile
     int64_t                  max_tokens  = 32768;
     int64_t                  batch_size  = 1;
 };

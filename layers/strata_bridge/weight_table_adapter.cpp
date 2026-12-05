@@ -117,6 +117,8 @@ std::vector<std::string> WeightTableAdapter::generate_weight_names() {
         std::string prefix = "blk." + std::to_string(i) + ".";
 
         // 判断是 GDN 还是QSA 层
+        // assumes QSA layers are uniformly spaced (every qsa_interval layers).
+        // for a model with non-uniform placement, replace this with an explicit layer_types[] lookup.
         bool is_qsa = ((i + 1) % geometry_.qsa_interval == 0);
 
         if (is_qsa) {

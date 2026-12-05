@@ -15,7 +15,7 @@ struct ModelGeometry {
     double  rms_eps       = 1e-6;
 
     // MoE
-    int64_t n_expert      = 512;
+    int64_t n_expert      = 256;  // default for Qwen3.8-Flash-Next; override from GGUF metadata
     int64_t n_expert_used = 10;
     int64_t n_ff          = 640;
     int64_t n_ff_shexp    = 640;

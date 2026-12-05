@@ -1,5 +1,12 @@
 // src/core/dequant.cpp
 // CPU scalar dequantizers: F16, Q6_K, IQ1_M.
+//
+// IMPORTANT: quantize_q8_1 must match the engine native_quantize_q8_1 exactly.
+// The engine native_mmvq.cu is compiled with per-file fast-math (-use_fast_math),
+// which makes its fp32 division use div.full.f32 (round-to-nearest-even).
+// This function must call the engine own quantizer (native_quantize_q8_1) rather
+// than a reimplemented version -- 3 out of 32768 blocks per 1M values differ at the
+// int8 boundary if the wrong rounding is used, causing cosine ~0.9995 instead of 1.0.
 // Block layouts and iq1s_grid table derived from ggml (MIT).
 // Q6_K and IQ1_M logic transcribed from dequantize_row_q6_K /
 // dequant_iq1_m in Strata engine/src/quant/dequant.cpp.

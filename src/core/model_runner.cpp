@@ -3,6 +3,7 @@
 #include "strata2/core/layer_interface.hpp"
 #include "strata2/core/weight_loader.hpp"
 #include "strata2/core/dequant.hpp"
+#include "strata2/core/strata_session.hpp"
 #include <cuda_runtime.h>
 #include <cstring>
 #include <cstdio>
@@ -16,6 +17,8 @@ struct ModelRunner::Impl {
     std::vector<std::unique_ptr<ILayer>> layers;
     float* R_in  = nullptr;
     float* R_out = nullptr;
+    std::unique_ptr<StrataSession> session;  // set when model paths are present
+    int64_t pos = 0;                          // KV-cache position, advances each forward_one call
     bool loaded = false;
 };
 
@@ -67,6 +70,15 @@ bool ModelRunner::load(std::string& err) {
             return false;
     }
 
+    // Engine path: when GGUF shards are configured, forward_one routes through
+    // StrataSession (the engine Verifier). Without them the config is a small
+    // synthetic geometry and the layer path below serves the unit tests.
+    if (!impl_->config.shard1_path.empty()) {
+        impl_->session = std::make_unique<StrataSession>();
+        if (!impl_->session->init(impl_->config, err))
+            return false;
+    }
+
     impl_->loaded = true;
     return true;
 }
@@ -76,6 +88,8 @@ void ModelRunner::unload() {
     if (impl_->R_in)  { cudaFree(impl_->R_in);  impl_->R_in  = nullptr; }
     if (impl_->R_out) { cudaFree(impl_->R_out); impl_->R_out = nullptr; }
     impl_->layers.clear();
+    impl_->session.reset();
+    impl_->pos = 0;
     impl_->loaded = false;
 }
 
@@ -119,9 +133,10 @@ static void dq_iq4_xs_block(const uint8_t* block, float* out) {
 static bool dequant_embedding(const uint8_t* emb_ptr, uint64_t total_bytes,
                                int32_t tok, int64_t n_embd, int64_t n_vocab,
                                float* out, std::string& err) {
-    // Determine encoding from tensor size.
-    // IQ4_XS: 136 bytes per 256-element block
-    // F16:    2 bytes per element
+    // Determine encoding from total byte count rather than a dtype tag because
+    // TensorHandle carries raw bytes from the GGUF weight_loader without a parsed
+    // type enum. IQ4_XS packs 256 elements in 136 bytes; F16 uses 2 bytes each.
+    // The dtype that is closer to the actual tensor size wins.
     uint64_t row_iq4xs = (uint64_t)(n_embd / 256) * 136;
     uint64_t row_f16   = (uint64_t)n_embd * 2;
     uint64_t exp_iq4xs = (uint64_t)n_vocab * row_iq4xs;
@@ -148,12 +163,24 @@ bool ModelRunner::forward_one(const int32_t* token_ids,
                               std::string& err) {
     if (!impl_->loaded) { err = "model not loaded"; return false; }
 
+    // Real inference: the engine Verifier path. We call forward() once per token
+    // rather than batching N tokens in one window because the decode window is
+    // exactly 1-token wide -- the same as the engine golden command (--tokens 1).
+    if (impl_->session) {
+        if (!impl_->session->forward(token_ids, n_tokens, impl_->pos,
+                                     logits_out, err))
+            return false;
+        impl_->pos += n_tokens;
+        return true;
+    }
+
     const auto& g = impl_->config.geometry;
     const int64_t n_embd = g.n_embd;
 
     const TensorHandle* emb_h = impl_->storage->query("token_embd.weight");
     if (!emb_h) {
-        // No weights loaded - passthrough for unit tests
+        // No weights loaded: synthetic config in a unit test. The test only checks
+        // that forward_one returns true; it does not inspect logits_out.
         return true;
     }
 
@@ -182,10 +209,16 @@ bool ModelRunner::forward_one(const int32_t* token_ids,
             ctx.layer_idx = (int64_t)i;
             if (!impl_->layers[i]->forward(ctx, impl_->R_in, impl_->R_out, err))
                 return false;
+            // Ping-pong: each layer reads from R_in and writes to R_out.
+            // Swapping pointers instead of copying keeps per-layer overhead to zero.
             std::swap(impl_->R_in, impl_->R_out);
         }
 
         if (logits_out && t == n_tokens - 1) {
+            // The layer path has no real LM head: R_in holds the last hidden state
+            // (n_embd floats), not full-vocab logits. We copy as many floats as we
+            // have, capped at n_vocab, so callers that read logits_out[n_vocab-1]
+            // do not read past the allocation.
             int64_t copy_n = n_embd < g.n_vocab ? n_embd : g.n_vocab;
             cudaMemcpy(logits_out, impl_->R_in,
                        (size_t)copy_n * sizeof(float), cudaMemcpyDeviceToHost);
