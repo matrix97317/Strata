@@ -28,6 +28,7 @@ add_strata2_test(test_qwen_layers     test_qwen_layers.cpp)
 add_strata2_test(test_model_runner    test_model_runner.cpp)
 add_strata2_test(test_gguf_reader      test_gguf_reader.cpp)
 add_strata2_test(test_e2e_inference    test_e2e_inference.cpp)
+add_strata2_test(test_engine_e2e       test_engine_e2e.cpp)   # ModelRunner -> StrataSession -> engine
 add_strata2_test(test_weight_loading   test_weight_loading.cpp)
 add_strata2_test(test_weight_parsing   test_weight_parsing.cpp)
 add_strata2_test(test_dequant         test_dequant.cpp)

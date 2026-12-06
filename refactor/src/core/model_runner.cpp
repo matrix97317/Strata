@@ -62,7 +62,12 @@ bool ModelRunner::load(std::string& err) {
         return false;
     }
 
-    if (!impl_->config.pack_dir.empty()) {
+    // Weights for the layer path come from the pack directory through Strata2's
+    // own loader. This applies only when no GGUF shards are configured: when
+    // they are, the engine path below owns the weights, and the pack is a pack
+    // (tokenizer, profile), not a GGUF file -- handing it to the loader is what
+    // made every real config fail to load before the engine was ever reached.
+    if (impl_->config.shard1_path.empty() && !impl_->config.pack_dir.empty()) {
         if (!load_weights_from_gguf(impl_->config.pack_dir,
                                     impl_->storage.get(), g, err))
             return false;
