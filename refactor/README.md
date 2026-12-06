@@ -20,6 +20,7 @@ python3 py/strata2_cli.py bench --prompt "def fib(n):" --gen 32
 ```
 
 The engine has to be built first, once. See [docs/BUILD_ENGINE.md](docs/BUILD_ENGINE.md) for the configure and build commands, the artefacts Strata2 links against, and the three gotchas.
+The pack and the expert profile it reads are made by the engine's tooling, not here: [docs/INPUTS.md](docs/INPUTS.md).
 
 To run the C++ test suite:
 ```sh
