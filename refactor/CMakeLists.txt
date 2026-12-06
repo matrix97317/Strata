@@ -14,8 +14,6 @@ find_package(CUDAToolkit REQUIRED)
 # --- core library ---
 add_library(strata2_core STATIC
     src/core/geometry.cpp
-    src/core/hetero_compute.cpp
-    src/core/compute_pipeline.cpp
     src/core/tensor_storage.cpp
     src/core/layer_registry.cpp
     src/core/model_runner.cpp

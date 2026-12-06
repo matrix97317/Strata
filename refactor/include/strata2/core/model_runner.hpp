@@ -2,7 +2,6 @@
 #include "geometry.hpp"
 #include "layer_interface.hpp"
 #include "tensor_storage.hpp"
-#include "hetero_compute.hpp"
 #include <string>
 #include <vector>
 #include <memory>
@@ -16,7 +15,6 @@ struct ModelConfig {
     ModelGeometry            geometry;
     std::vector<std::string> layer_types; // e.g. ["gdn","gdn","gdn","qsa",...]
     StorageConfig            storage;
-    SchedulerConfig          scheduler;
     std::string              pack_dir;    // path to model pack
     std::string              shard1_path;  // --native: first GGUF model shard
     std::string              shard2_path;  // --ple-gguf: second GGUF model shard
@@ -56,7 +54,6 @@ public:
 
     const ModelGeometry& geometry() const;
     ITensorStorage*      storage();
-    IHeteroScheduler*    scheduler();
 
 private:
     struct Impl;

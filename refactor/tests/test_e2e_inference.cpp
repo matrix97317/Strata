@@ -36,7 +36,6 @@ protected:
         cfg.geometry.hc = 2;
 
         cfg.storage.vram_budget_bytes = 128ull << 20;
-        cfg.scheduler.cpu_workers = 4;
     }
     ModelConfig cfg;
 };
@@ -47,7 +46,6 @@ TEST_F(E2EInferenceTest, ModelRunnerLoads) {
     ASSERT_TRUE(runner.load(err)) << err;
     EXPECT_TRUE(runner.loaded());
     EXPECT_NE(runner.storage(), nullptr);
-    EXPECT_NE(runner.scheduler(), nullptr);
 }
 
 TEST_F(E2EInferenceTest, ForwardOneStub) {

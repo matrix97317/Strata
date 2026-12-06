@@ -33,8 +33,6 @@ static ModelConfig small_config() {
 
     cfg.storage.vram_budget_bytes   = 128ull << 20;  // 128 MiB
     cfg.storage.pinned_budget_bytes = 64ull << 20;
-    cfg.scheduler.cpu_workers = 4;
-    cfg.scheduler.pcie_fraction = 0.3f;
     cfg.max_tokens  = 2048;
     cfg.batch_size  = 1;
     return cfg;
@@ -76,13 +74,6 @@ TEST_F(ModelRunnerTest, StorageCreated) {
     std::string err;
     ASSERT_TRUE(runner.load(err)) << err;
     EXPECT_NE(runner.storage(), nullptr);
-}
-
-TEST_F(ModelRunnerTest, SchedulerCreated) {
-    ModelRunner runner(cfg);
-    std::string err;
-    ASSERT_TRUE(runner.load(err)) << err;
-    EXPECT_NE(runner.scheduler(), nullptr);
 }
 
 TEST_F(ModelRunnerTest, LayersCreatedFromGeometry) {

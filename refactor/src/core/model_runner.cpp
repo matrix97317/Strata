@@ -13,7 +13,6 @@ namespace strata2::core {
 struct ModelRunner::Impl {
     ModelConfig               config;
     std::unique_ptr<ITensorStorage> storage;
-    std::unique_ptr<IHeteroScheduler> scheduler;
     std::vector<std::unique_ptr<ILayer>> layers;
     float* R_in  = nullptr;
     float* R_out = nullptr;
@@ -32,7 +31,6 @@ bool ModelRunner::load(std::string& err) {
     if (!impl_->config.geometry.validate(err)) return false;
 
     impl_->storage   = make_tensor_storage(impl_->config.storage);
-    impl_->scheduler = make_hetero_scheduler(impl_->config.scheduler);
 
     const auto& g = impl_->config.geometry;
     if (impl_->config.layer_types.empty()) {
@@ -233,6 +231,5 @@ GenerateResult ModelRunner::generate(const std::vector<int32_t>&, int32_t, float
 
 const ModelGeometry& ModelRunner::geometry() const { return impl_->config.geometry; }
 ITensorStorage*      ModelRunner::storage()   { return impl_->storage.get(); }
-IHeteroScheduler*    ModelRunner::scheduler() { return impl_->scheduler.get(); }
 
 } // namespace strata2::core
