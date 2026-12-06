@@ -33,6 +33,22 @@ bool ModelRunner::load(std::string& err) {
     impl_->storage   = make_tensor_storage(impl_->config.storage);
 
     const auto& g = impl_->config.geometry;
+
+    // The engine path owns the weights and the compute: StrataSession builds the
+    // engine's Verifier straight from the GGUF shards. Only when no shards are
+    // configured does Strata2 build its own layer stack, allocate the residual
+    // buffers and load weights from the pack -- that is the synthetic geometry
+    // the unit tests use, and the oracle path. Building 48 layers here for a
+    // config that will never execute them also made load() depend on the layer
+    // registry being linked, which a program that uses only the engine does not.
+    if (!impl_->config.shard1_path.empty()) {
+        impl_->session = std::make_unique<StrataSession>();
+        if (!impl_->session->init(impl_->config, err))
+            return false;
+        impl_->loaded = true;
+        return true;
+    }
+
     if (impl_->config.layer_types.empty()) {
         for (int64_t i = 0; i < g.n_layers; ++i) {
             const char* type = g.is_qsa_layer(i) ? "qwen_qsa" : "qwen_gdn";
@@ -63,22 +79,11 @@ bool ModelRunner::load(std::string& err) {
     }
 
     // Weights for the layer path come from the pack directory through Strata2's
-    // own loader. This applies only when no GGUF shards are configured: when
-    // they are, the engine path below owns the weights, and the pack is a pack
-    // (tokenizer, profile), not a GGUF file -- handing it to the loader is what
-    // made every real config fail to load before the engine was ever reached.
-    if (impl_->config.shard1_path.empty() && !impl_->config.pack_dir.empty()) {
+    // own loader. A pack is a pack (tokenizer, expert profile), not a GGUF file;
+    // the engine path above is the only one that supplies GGUF weights.
+    if (!impl_->config.pack_dir.empty()) {
         if (!load_weights_from_gguf(impl_->config.pack_dir,
                                     impl_->storage.get(), g, err))
-            return false;
-    }
-
-    // Engine path: when GGUF shards are configured, forward_one routes through
-    // StrataSession (the engine Verifier). Without them the config is a small
-    // synthetic geometry and the layer path below serves the unit tests.
-    if (!impl_->config.shard1_path.empty()) {
-        impl_->session = std::make_unique<StrataSession>();
-        if (!impl_->session->init(impl_->config, err))
             return false;
     }
 
