@@ -235,10 +235,6 @@ bool ModelRunner::forward_one(const int32_t* token_ids,
     return true;
 }
 
-GenerateResult ModelRunner::generate(const std::vector<int32_t>&, int32_t, float) {
-    GenerateResult res; res.error = "generate() not implemented yet"; return res;
-}
-
 const ModelGeometry& ModelRunner::geometry() const { return impl_->config.geometry; }
 ITensorStorage*      ModelRunner::storage()   { return impl_->storage.get(); }
 

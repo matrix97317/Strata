@@ -10,7 +10,7 @@ tmp/
 *.backup/
 
 # editor / backup noise
-*.bak
+*.bak*
 *.orig
 *~
 
