@@ -19,6 +19,8 @@ python3 py/strata2_cli.py generate "def fib(n):" --max-new 24
 python3 py/strata2_cli.py bench --prompt "def fib(n):" --gen 32
 ```
 
+The engine has to be built first, once. See [docs/BUILD_ENGINE.md](docs/BUILD_ENGINE.md) for the configure and build commands, the artefacts Strata2 links against, and the three gotchas.
+
 To run the C++ test suite:
 ```sh
 cmake --build build -j && ctest --test-dir build
