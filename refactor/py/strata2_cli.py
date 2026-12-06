@@ -35,7 +35,13 @@ DEFAULT_SHARD2 = (
     "Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf"
 )
 DEFAULT_PROFILE = "/root/workspace/Strata/terminal/data/expert-profile-coder.bin"
-DEFAULT_DRIVER = "/tmp/verifier_driver"
+# The Strata2 entry point: built on ModelRunner, so the CLI exercises the
+# architecture (ModelRunner -> StrataSession -> engine Verifier) rather than
+# a separate driver program. STRATA2_DRIVER overrides, --driver beats both.
+DEFAULT_DRIVER = os.environ.get(
+    "STRATA2_DRIVER",
+    str(Path(__file__).resolve().parent.parent / "build" / "strata2_run"),
+)
 
 
 # --------------------------------------------------------------------------- tokenizer
@@ -73,7 +79,7 @@ def run_driver(args, prompt_ids, gen, out_path=None, warm=None):
     if not os.path.exists(driver):
         sys.exit(
             f"strata2: no driver at {driver}\n"
-            f"  build it:  cd {Path(__file__).resolve().parent.parent} && sh tools/build_verifier_driver.sh"
+            f"  build it:  cd {Path(__file__).resolve().parent.parent} && cmake --build build --target strata2_run"
         )
 
     cmd = [

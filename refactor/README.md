@@ -1,6 +1,6 @@
 # Strata2
 
-Strata2 is a readable entry point and precision oracle for the Strata inference engine. It reuses the engine's own kernels and CUDA graph verbatim — no kernel reimplementation. Its primary job is to give downstream callers a clean C++ and Python API into the engine's single-token decode path, with 22 ctest cases that guard bit-parity against the engine's golden output (cosine 1.000000000000, max_abs 0).
+Strata2 is a readable entry point and precision oracle for the Strata inference engine. It reuses the engine's own kernels and CUDA graph verbatim — no kernel reimplementation. Its primary job is to give downstream callers a clean C++ and Python API into the engine's single-token decode path, with 23 ctest cases that guard bit-parity against the engine's golden output (cosine 1.000000000000, max_abs 0).
 
 ## Quick start
 
@@ -20,6 +20,7 @@ python3 py/strata2_cli.py bench --prompt "def fib(n):" --gen 32
 ```
 
 The engine has to be built first, once. See [docs/BUILD_ENGINE.md](docs/BUILD_ENGINE.md) for the configure and build commands, the artefacts Strata2 links against, and the three gotchas.
+The pack and the expert profile it reads are made by the engine's tooling, not here: [docs/INPUTS.md](docs/INPUTS.md).
 
 To run the C++ test suite:
 ```sh
@@ -30,7 +31,7 @@ cmake --build build -j && ctest --test-dir build
 
 - **Bridge layer calls engine functions directly.** `layers/strata_bridge/` holds thin C++ wrappers around `strata::core::*` and `strata::kernels::*`. No arithmetic is reimplemented here; every number comes from the engine.
 - **`ModelRunner` wraps `StrataSession`, which wraps `Verifier`.** `StrataSession::init()` runs the same construction sequence as `tools/verifier_driver.cpp` (itself mirroring `engine/src/program/generate.cpp`). `StrataSession::forward()` calls `Verifier::run()` once per token at an advancing KV-cache position.
-- **22 ctest cases guard bit-parity.** The bridge tests (`test_m8_e2e`, `test_bridge_gemv`, `test_bridge_qsa`, `test_bridge_hc`, `test_bridge_ssm`, `test_moe_bridge`) compare Strata2 output against engine reference values and must all pass before any change is merged.
+- **23 ctest cases guard bit-parity.** The bridge tests (`test_m8_e2e`, `test_bridge_gemv`, `test_bridge_qsa`, `test_bridge_hc`, `test_bridge_ssm`, `test_moe_bridge`) compare Strata2 output against engine reference values and must all pass before any change is merged.
 
 ## Repo layout
 
@@ -39,7 +40,7 @@ cmake --build build -j && ctest --test-dir build
 | `src/` | Core C++ library: `model_runner`, `strata_session`, `dequant`, geometry, weight loader, ops |
 | `include/` | Public headers (`strata2/core/`) |
 | `layers/strata_bridge/` | Engine bridge: `WeightTable` adapter, kernel shims for QSA/GDN/MoE/HC/SSM |
-| `tests/` | 22 ctest cases covering geometry, dequant, layers, bridge parity, and E2E |
+| `tests/` | 23 ctest cases covering geometry, dequant, layers, bridge parity, and E2E |
 | `tools/` | `verifier_driver.cpp` (the golden single-token probe) and its build script |
 | `py/` | `strata2_cli.py` — tokenize, invoke the driver, decode and report |
 

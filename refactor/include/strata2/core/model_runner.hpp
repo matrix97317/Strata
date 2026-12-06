@@ -23,14 +23,6 @@ struct ModelConfig {
     int64_t                  batch_size  = 1;
 };
 
-// Forward result
-struct GenerateResult {
-    std::vector<int32_t> token_ids;
-    double               tokens_per_sec = 0;
-    std::string          error;
-    bool ok() const { return error.empty(); }
-};
-
 // ModelRunner: 把 ModelConfig 变成可用的推理实例
 class ModelRunner {
 public:
@@ -40,11 +32,6 @@ public:
     bool load(std::string& err);
     void unload();
     bool loaded() const;
-
-    // 单次生成（tokens in → tokens out）
-    GenerateResult generate(const std::vector<int32_t>& prompt_ids,
-                            int32_t max_new_tokens,
-                            float temperature = 1.0f);
 
     // 底层：一次 forward（所有层）
     bool forward_one(const int32_t* token_ids,

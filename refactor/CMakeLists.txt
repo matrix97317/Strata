@@ -129,3 +129,11 @@ if(EXISTS "${STRATA_BUILD_PATH}/libstrata_core.a")
 else()
     message(STATUS "Original Strata not found, bridge uses stub implementation")
 endif()
+
+# ---------------------------------------------------------------------------
+# The entry point py/strata2_cli.py runs. It goes through ModelRunner ->
+# StrataSession -> the engine's Verifier, so the CLI exercises the
+# architecture rather than the raw driver.
+add_executable(strata2_run tools/strata2_run.cpp)
+target_link_libraries(strata2_run PRIVATE strata2_core CUDA::cudart)
+target_include_directories(strata2_run PRIVATE ${CMAKE_SOURCE_DIR}/include)
