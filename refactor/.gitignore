@@ -1,0 +1,34 @@
+# build trees
+build/
+build-*/
+cmake-build-*/
+
+# scratch and stale whole-tree copies
+tmp/
+
+# stale directory copies kept for reference
+*.backup/
+
+# editor / backup noise
+*.bak
+*.orig
+*~
+
+# stray pre-refactor ELF binaries at the top level (sources are tracked, binaries are not)
+/complete_inference
+/complete_moe_inference
+/debug_e2e
+/debug_inference
+/demo_inference_final
+/demo_inference_fixed
+/demo_inference_real
+/list_tensors
+/simple_e2e
+/simple_e2e_debug
+/simple_moe_demo
+/test_final_moe
+/test_simple_moe
+
+# python
+__pycache__/
+*.pyc
